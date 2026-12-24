@@ -11,4 +11,4 @@ jobs:
         with: { gradle-version: '8.7' }
       - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
-        with: { name: TuningSound-apk, path: app/build/outputs/apk/debug/*.apk }
+        with: { name: tuneFLOW-apk, path: app/build/outputs/apk/debug/*.apk }
