@@ -3,6 +3,7 @@ package id.tuning.sound
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.media.*
@@ -18,7 +19,17 @@ const val N = 16384
 const val B = 28
 val FC = DoubleArray(B) { 1000.0 * 2.0.pow((it - 15) / 3.0) } // 31 Hz - 16 kHz, 1/3 oktaf
 
+val NAMA = arrayOf("31.5","40","50","63","80","100","125","160","200","250","315","400","500","630","800","1k","1.25k","1.6k","2k","2.5k","3.15k","4k","5k","6.3k","8k","10k","12.5k","16k")
+val OUTS = arrayOf("ST (main)", "AUX mono", "AUX stereo")
+
 class MainActivity : Activity() {
+    private var mixer = 0
+    private var out = 0
+    private var geq = false
+    private val points = mutableListOf<DoubleArray>()
+    private val pointOk = BooleanArray(B) { true }
+    private lateinit var eqBtn: Button
+    private lateinit var pointBtn: Button
     @Volatile private var recording = false
     @Volatile private var noiseOn = false
     @Volatile private var reset = false
@@ -38,7 +49,7 @@ class MainActivity : Activity() {
         prefs.getString(Build.MODEL, null)?.split(",")?.let { l -> cal = DoubleArray(B) { l[it].toDouble() } }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
         root.addView(TextView(this).apply {
-            text = "HP: ${Build.MANUFACTURER} ${Build.MODEL}" + if (prefs.contains(Build.MODEL)) " (terkalibrasi)" else " (belum kalibrasi)"
+            text = "tuneFLOW\nHP: ${Build.MANUFACTURER} ${Build.MODEL}" + if (prefs.contains(Build.MODEL)) " (terkalibrasi)" else " (belum kalibrasi)"
         })
         fun button(t: String, f: (Button) -> Unit) = root.addView(Button(this).apply { text = t; setOnClickListener { f(this) } })
         button("Pink noise: MATI") { noiseOn = !noiseOn; it.text = "Pink noise: " + if (noiseOn) "NYALA" else "MATI"; if (noiseOn) playPink() }
@@ -54,6 +65,24 @@ class MainActivity : Activity() {
             } else toast("Tunggu beberapa detik")
         }
         button("Hapus kalibrasi") { cal = DoubleArray(B); prefs.edit().remove(Build.MODEL).apply(); refresh() }
+        button("Mixer: Yamaha TF5") { mixer = 1 - mixer; it.text = "Mixer: " + if (mixer == 0) "Yamaha TF5" else "Umum"; fixEq() }
+        button("Output: ST (main)") { out = (out + 1) % 3; it.text = "Output: " + OUTS[out]; fixEq() }
+        button("EQ: PEQ 4 band") { geq = !geq; fixEq() }
+        eqBtn = root.getChildAt(root.childCount - 1) as Button
+        button("Simpan titik ukur (0)") {
+            if (frames > 30) {
+                points.add(relative(db(power)))
+                for (i in 0 until B) pointOk[i] = pointOk[i] && clear(i)
+                it.text = "Simpan titik ukur (${points.size})"
+                hold = false; reset = true
+                toast("Tersimpan. Pindahkan HP ke titik lain"); refresh()
+            } else toast("Tunggu beberapa detik")
+        }
+        pointBtn = root.getChildAt(root.childCount - 1) as Button
+        button("Reset titik ukur") { points.clear(); pointOk.fill(true); pointBtn.text = "Simpan titik ukur (0)"; reset = true; hold = false }
+        button("Impor file kalibrasi mic (.txt)") {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 2)
+        }
         graph = Graph(this)
         root.addView(graph, LinearLayout.LayoutParams(-1, 650))
         info = TextView(this).apply { textSize = 16f }
@@ -157,24 +186,67 @@ class MainActivity : Activity() {
         else -> 0.0
     }
 
-    private fun refresh() {
-        if (frames == 0) return
-        val rel = relative(db(power))
-        val diff = DoubleArray(B) { rel[it] - cal[it] - target(FC[it]) }
-        val ok = BooleanArray(B) { i -> noise?.let { 10 * log10(power[i] / it[i]) > 10 } ?: true }
-        graph.diff = diff; graph.ok = ok; graph.invalidate()
-        val list = (0 until B).filter { ok[it] && abs(diff[it]) > 3 }.sortedByDescending { abs(diff[it]) }.take(6)
-        info.text = buildString {
-            append("SARAN EQ\n")
-            if (list.isEmpty()) append("Tidak ada selisih lebih dari 3 dB.\n")
-            for (i in list) {
-                val f = if (FC[i] >= 1000) "%.1f kHz".format(FC[i] / 1000) else "%.0f Hz".format(FC[i])
-                val d = diff[i]
-                if (d > 0) append("$f berlebih → potong %.0f dB\n".format(min(d, 6.0)))
-                else append("$f kurang → naikkan %.0f dB\n".format(min(-d, 3.0)))
+    private fun clear(i: Int) = noise?.let { 10 * log10(power[i] / it[i]) > 10 } ?: true
+
+    private fun fixEq() {
+        if (mixer == 0 && out == 2 && geq) { geq = false; toast("AUX stereo TF5 tidak punya GEQ") }
+        eqBtn.text = if (geq) "EQ: GEQ (slider)" else "EQ: PEQ 4 band"
+        refresh()
+    }
+
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        val uri = data?.data ?: return
+        if (req != 2 || res != RESULT_OK) return
+        val rows = try {
+            contentResolver.openInputStream(uri)!!.bufferedReader().readLines().mapNotNull { line ->
+                val v = line.trim().split(Regex("[\\s,;]+"))
+                val f = v.getOrNull(0)?.toDoubleOrNull(); val d = v.getOrNull(1)?.toDoubleOrNull()
+                if (f != null && d != null && f > 0) f to d else null
             }
-            if (ok.any { !it }) append("Bar abu-abu: terlalu dekat noise ruangan, diabaikan.\n")
-            append("Ubah sedikit, lalu ukur ulang. Lubang sempit jangan dipaksa boost.")
+        } catch (e: Exception) { emptyList<Pair<Double, Double>>() }
+        if (rows.size < 10) { toast("File tidak terbaca (format: frekuensi dB)"); return }
+        cal = relative(DoubleArray(B) { i -> rows.minByOrNull { abs(ln(it.first / FC[i])) }!!.second })
+        prefs.edit().putString(Build.MODEL, cal.joinToString(",")).apply()
+        toast("Kalibrasi diimpor"); refresh()
+    }
+
+    private fun refresh() {
+        if (frames == 0 && points.isEmpty()) return
+        val x = if (points.isEmpty()) relative(db(power)) else DoubleArray(B) { i -> points.sumOf { it[i] } / points.size }
+        val diff = relative(DoubleArray(B) { x[it] - cal[it] - target(FC[it]) })
+        val ok = BooleanArray(B) { if (points.isEmpty()) clear(it) else pointOk[it] }
+        graph.diff = diff; graph.ok = ok; graph.invalidate()
+        // lubang sempit: jauh di bawah kedua tetangganya
+        val hole = BooleanArray(B) { it in 1 until B - 1 && diff[it] < -3 && diff[it - 1] - diff[it] > 5 && diff[it + 1] - diff[it] > 5 }
+        fun sign(i: Int) = if (!ok[i] || hole[i] || abs(diff[i]) <= 3) 0 else if (diff[i] > 0) 1 else -1
+        fun gain(d: Double) = (-d).coerceIn(-6.0, 3.0)
+        info.text = buildString {
+            append("SARAN ${if (geq) "GEQ" else "PEQ"} - ${OUTS[out]}\n")
+            append(if (points.isEmpty()) "(1 titik, sementara)\n" else "(rata-rata ${points.size} titik)\n")
+            if (geq) {
+                val list = (1..26).filter { sign(it) != 0 }.sortedByDescending { abs(diff[it]) }.take(15).sorted()
+                for (i in list) append("Slider %s Hz: %+.0f dB\n".format(NAMA[i], gain(diff[i])))
+                if (list.isEmpty()) append("Tidak perlu diubah.\n")
+            } else {
+                val areas = mutableListOf<IntRange>()
+                var i = 1
+                while (i <= 26) {
+                    var j = i
+                    if (sign(i) != 0) { while (j < 26 && sign(j + 1) == sign(i)) j++; areas.add(i..j) }
+                    i = j + 1
+                }
+                val top = areas.sortedByDescending { r -> r.sumOf { abs(diff[it]) } }.take(4).sortedBy { it.first }
+                for ((n, r) in top.withIndex()) {
+                    val f = sqrt(FC[r.first] * FC[r.last])
+                    val width = FC[r.last] * 2.0.pow(1.0 / 6) - FC[r.first] * 2.0.pow(-1.0 / 6)
+                    val q = (f / width).coerceIn(0.5, 8.0)
+                    append("Band %d: %.0f Hz, %+.0f dB, Q %.1f\n".format(n + 1, f, gain(r.sumOf { diff[it] } / r.count()), q))
+                }
+                if (top.isEmpty()) append("Tidak perlu diubah.\n")
+            }
+            for (i in 1..26) if (hole[i]) append("${NAMA[i]} Hz: lubang sempit, jangan di-boost.\n")
+            if (abs(diff[0]) > 6 || abs(diff[27]) > 6) append("31.5 Hz / 16 kHz meragukan untuk mic HP, diabaikan.\n")
+            append("Ubah bertahap, lalu ukur ulang.")
         }
     }
 
